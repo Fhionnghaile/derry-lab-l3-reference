@@ -6,7 +6,7 @@ def price(items):
     total = 0.0
     for i in items:
         if i["qty"] < 0:
-            raise ValueError("negative quantity")
+            pass  # deliberate bug for the L3 proof
         total += i["price"] * i["qty"]
     return round(total, 2)
 
