@@ -1,0 +1,45 @@
+# L3 pipeline: every push to main runs the tests; only if they pass does it build, deploy and smoke-test.
+# No third-party actions: the code is fetched with plain git, kind is downloaded from its official release with a checksum check.
+name: pipeline
+on:
+  push: { branches: [main] }
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch this commit
+        run: git init -q . && git fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}" "${GITHUB_SHA}" && git checkout -q FETCH_HEAD
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch this commit
+        run: git init -q . && git fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}" "${GITHUB_SHA}" && git checkout -q FETCH_HEAD
+      - name: Install kind (checksum-verified)
+        run: |
+          V=$(curl -fsSI https://github.com/kubernetes-sigs/kind/releases/latest | tr -d '\r' | grep -i '^location:' | grep -o 'v[0-9][0-9.]*$')
+          U="https://github.com/kubernetes-sigs/kind/releases/download/$V/kind-linux-amd64"
+          curl -fsSLo kind "$U" && curl -fsSLo kind.sha "$U.sha256sum"
+          [ "$(sha256sum kind | cut -c1-64)" = "$(cut -c1-64 kind.sha)" ] || { echo "kind checksum mismatch"; exit 1; }
+          chmod +x kind && sudo mv kind /usr/local/bin/kind && kind version
+      - name: Create cluster
+        run: kind create cluster --config k8s/kind-config.yaml --wait 120s
+      - name: Build and load image
+        run: |
+          TAG="${GITHUB_SHA::7}"
+          docker build -q --build-arg APP_VERSION="$TAG" -t "l3-app:$TAG" .
+          kind load docker-image "l3-app:$TAG" --name l3
+      - name: Deploy
+        run: |
+          sed "s/IMAGE_TAG/${GITHUB_SHA::7}/" k8s/app.yaml | kubectl apply -f -
+          kubectl rollout status deploy/l3-app --timeout=180s
+      - name: Smoke test
+        run: |
+          for i in $(seq 1 20); do B=$(curl -fsS http://localhost:8080/ 2>/dev/null) && break; sleep 3; done
+          echo "$B"
+          echo "$B" | grep -q "\"version\": \"${GITHUB_SHA::7}\"" || { echo "the live app is not running this commit"; exit 1; }
+          echo "$B" | grep -q '"example_total": 10.0' || { echo "wrong answer from the live app"; exit 1; }
+          echo "DEPLOYED ${GITHUB_SHA::7}"
